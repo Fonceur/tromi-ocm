@@ -8,7 +8,8 @@ writes nothing and fails, which leaves the last good file in place.
 Standard library only, on purpose: this is the one step that holds the API key, so no
 installed package runs beside it.
 
-Keep the fields in step with the app's `OcmStationResponse.toEntity`.
+Keep the fields in step with the app's `OcmFileStationDto`, and never break the format in
+place: see the README.
 """
 import argparse
 import hashlib

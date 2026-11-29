@@ -54,8 +54,13 @@ published, cut at the API's cap, a row with no title or position, or a data prov
 Charge Map doesn't flag as open data. It publishes nothing, so Pages keeps serving the last
 good file and `built_at` ages.
 
-These fields mirror the app's `OcmStationResponse.toEntity`. If that changes, change them here
-too.
+These fields mirror the app's `OcmFileStationDto`. Adding a key is safe: the app ignores the
+ones it doesn't know.
+
+**The format can't break in place.** Tromi 1.0.10 and later refuse a file whose `schema` isn't
+1, so `stations.json` and `index.json` stay schema 1 at these URLs for as long as any shipped
+version reads them. A change that removes or renames a key, or changes a value's type, goes in
+a new file name beside these.
 
 ```bash
 python3 -m unittest discover -s tests
