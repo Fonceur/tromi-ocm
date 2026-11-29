@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""Publish the Open Charge Map chargers Tromi shows, as one static file.
+
+Each run asks Open Charge Map for the app's area, keeps the fields the app reads, and
+writes `data/qc/stations.json` and `data/qc/index.json`. A run whose answer looks wrong
+writes nothing and fails, which leaves the last good file in place.
+
+Standard library only, on purpose: this is the one step that holds the API key, so no
+installed package runs beside it.
+
+Keep the fields in step with the app's `OcmStationResponse.toEntity`.
+"""
+import argparse
+import hashlib
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+OUT = ROOT / "data" / "qc"
+API = "https://api.openchargemap.io/v3"
+USER_AGENT = "tromi-ocm/1.0 (https://github.com/Fonceur/tromi-ocm)"
+
+SCHEMA_VERSION = 1
+
+# The app's area: Québec and what a trip out of it reaches (OcmRemoteDataSource).
+BOUNDING_BOX = "(43.4,-79.8),(62.6,-57.1)"
+COUNTRY = "CA"
+# A hard cap, not a page size: Open Charge Map stops at it without saying so, so an
+# answer of exactly this many rows is treated as cut short.
+MAX_RESULTS = 20_000
+
+# 11,791 rows on 2026-11-29. Under the floor, or under this share of the rows already
+# published, reads as a short answer.
+ROW_FLOOR = 9_000
+MIN_SHARE_OF_PUBLISHED = 0.9
+
+
+class Refused(Exception):
+    """The answer can't be published: write nothing and fail so someone is told."""
+
+
+def get(path, params, key):
+    """One GET. The key rides a header, so it is in no URL, and no error text carries it."""
+    url = f"{API}/{path}?{urllib.parse.urlencode(params)}"
+    request = urllib.request.Request(url, headers={"X-API-Key": key, "User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=300) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as e:
+        raise Refused(f"{path}: HTTP {e.code}") from None
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
+        raise Refused(f"{path}: {type(e).__name__}") from None
+
+
+def fetch(key):
+    """(pois, reference). `compact` drops the nested reference objects, which
+    `reference` then resolves: the same values in 11 MB instead of 38 MB."""
+    pois = get("poi/", {"boundingbox": BOUNDING_BOX, "countrycode": COUNTRY,
+                        "maxresults": MAX_RESULTS, "compact": "true", "verbose": "false"}, key)
+    reference = get("referencedata/", {}, key)
+    return pois, reference
+
+
+def text(value, where):
+    if value is not None and not isinstance(value, str):
+        raise Refused(f"{where}: expected text, got {type(value).__name__}")
+    return value
+
+
+def number(value, where, required=False):
+    if value is None and not required:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise Refused(f"{where}: expected a number, got {type(value).__name__}")
+    return value
+
+
+def whole(value, where, required=False):
+    if value is None and not required:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise Refused(f"{where}: expected a whole number, got {type(value).__name__}")
+    return value
+
+
+def without_nulls(pairs):
+    return {key: value for key, value in pairs if value is not None}
+
+
+def station(poi, operators):
+    """One row: only what the app stores, values as Open Charge Map gives them."""
+    poi_id = whole(poi.get("ID"), "ID", required=True)
+    where = f"POI {poi_id}"
+    address = poi.get("AddressInfo")
+    if not isinstance(address, dict):
+        raise Refused(f"{where}: no AddressInfo")
+    title = text(address.get("Title"), f"{where} Title")
+    if title is None:
+        # The app's parser requires a title; one row without it fails its whole refresh.
+        raise Refused(f"{where}: no Title")
+    operator_id = whole(poi.get("OperatorID"), f"{where} OperatorID")
+    if operator_id is not None and operator_id not in operators:
+        raise Refused(f"{where}: operator {operator_id} isn't in the reference data")
+    connections = poi.get("Connections") or []
+    if not isinstance(connections, list):
+        raise Refused(f"{where}: Connections isn't a list")
+    return without_nulls([
+        ("id", poi_id),
+        ("title", title),
+        ("address", text(address.get("AddressLine1"), f"{where} AddressLine1")),
+        ("town", text(address.get("Town"), f"{where} Town")),
+        ("province", text(address.get("StateOrProvince"), f"{where} StateOrProvince")),
+        ("postcode", text(address.get("Postcode"), f"{where} Postcode")),
+        ("lat", number(address.get("Latitude"), f"{where} Latitude", required=True)),
+        ("lon", number(address.get("Longitude"), f"{where} Longitude", required=True)),
+        ("operator", operators.get(operator_id)),
+        ("usage_cost", text(poi.get("UsageCost"), f"{where} UsageCost")),
+        ("status_updated", text(poi.get("DateLastStatusUpdate"), f"{where} DateLastStatusUpdate")),
+        ("provider", whole(poi.get("DataProviderID"), f"{where} DataProviderID", required=True)),
+        ("connections", [without_nulls([
+            ("type", whole(c.get("ConnectionTypeID"), f"{where} ConnectionTypeID")),
+            ("level", whole(c.get("LevelID"), f"{where} LevelID")),
+            ("kw", number(c.get("PowerKW"), f"{where} PowerKW")),
+            ("quantity", whole(c.get("Quantity"), f"{where} Quantity")),
+        ]) for c in connections]),
+    ])
+
+
+def providers(stations, reference):
+    """The data providers of the rows published, each with its licence as Open Charge
+    Map states it. One that isn't flagged open refuses the whole file."""
+    known = {p["ID"]: p for p in reference.get("DataProviders", [])}
+    counts = {}
+    for row in stations:
+        counts[row["provider"]] = counts.get(row["provider"], 0) + 1
+    listed = []
+    for provider_id, rows in sorted(counts.items(), key=lambda item: (-item[1], item[0])):
+        provider = known.get(provider_id)
+        if provider is None:
+            raise Refused(f"provider {provider_id} isn't in the reference data")
+        if provider.get("IsOpenDataLicensed") is not True:
+            raise Refused(f"provider {provider_id} ({provider.get('Title')}) isn't flagged "
+                          f"as open data: {rows} rows")
+        listed.append(without_nulls([
+            ("id", provider_id),
+            ("title", provider.get("Title")),
+            ("url", provider.get("WebsiteURL")),
+            ("license", " ".join(str(provider.get("License") or "").split()) or None),
+            ("rows", rows),
+        ]))
+    return listed
+
+
+def build(pois, reference, published_rows=None):
+    """The file's content. Raises Refused for an answer that shouldn't replace the
+    published file: cut at the cap, too short, or a row the app couldn't read."""
+    if not isinstance(pois, list):
+        raise Refused("the POI answer isn't a list")
+    if len(pois) >= MAX_RESULTS:
+        raise Refused(f"{len(pois)} rows, the cap: the answer is cut short")
+    if len(pois) < ROW_FLOOR:
+        raise Refused(f"only {len(pois)} rows (floor {ROW_FLOOR})")
+    if published_rows and len(pois) < published_rows * MIN_SHARE_OF_PUBLISHED:
+        raise Refused(f"only {len(pois)} rows, against {published_rows} published")
+    operators = {o["ID"]: o.get("Title") for o in reference.get("Operators", [])}
+    # Blank reads as no operator, as in the app.
+    operators = {k: (v if isinstance(v, str) and v.strip() else None) for k, v in operators.items()}
+    stations = sorted((station(poi, operators) for poi in pois), key=lambda row: row["id"])
+    ids = [row["id"] for row in stations]
+    if len(set(ids)) != len(ids):
+        raise Refused("the same POI id appears twice")
+    return {
+        "schema": SCHEMA_VERSION,
+        "source": "Open Charge Map (https://openchargemap.org)",
+        "providers": providers(stations, reference),
+        "stations": stations,
+    }
+
+
+def dumps(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def render(payload):
+    """One row per line, so a week's commit shows what changed. No build time in it:
+    the bytes change only when the data does."""
+    fields = [f"{dumps(key)}:{dumps(value)}" for key, value in payload.items()
+              if not isinstance(value, list)]
+    fields += [dumps(key) + ":[\n" + ",\n".join(dumps(e) for e in value) + "\n]"
+               for key, value in payload.items() if isinstance(value, list)]
+    return "{" + ",\n".join(fields) + "}\n"
+
+
+def index(stations_text, rows, built_at):
+    data = stations_text.encode("utf-8")
+    return dumps({"schema": SCHEMA_VERSION, "built_at": built_at, "rows": rows,
+                  "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}) + "\n"
+
+
+def published_rows(out):
+    """Rows in the file already published, or None when there is none yet."""
+    try:
+        return int(json.loads((out / "index.json").read_text(encoding="utf-8"))["rows"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--raw-dir", type=Path,
+                        help="read poi.json and referencedata.json from this directory "
+                             "instead of calling the API")
+    parser.add_argument("--save-raw", type=Path,
+                        help="also save the API's two answers to this directory")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.raw_dir:
+            pois = json.loads((args.raw_dir / "poi.json").read_text(encoding="utf-8"))
+            reference = json.loads((args.raw_dir / "referencedata.json").read_text(encoding="utf-8"))
+        else:
+            key = os.environ.get("OCM_API_KEY", "").strip()
+            if not key:
+                raise Refused("OCM_API_KEY isn't set")
+            pois, reference = fetch(key)
+            if args.save_raw:
+                args.save_raw.mkdir(parents=True, exist_ok=True)
+                (args.save_raw / "poi.json").write_text(dumps(pois), encoding="utf-8")
+                (args.save_raw / "referencedata.json").write_text(dumps(reference), encoding="utf-8")
+        payload = build(pois, reference, published_rows(OUT))
+    except Refused as e:
+        print(f"::error::Nothing published: {e}")
+        return 1
+
+    stations_text = render(payload)
+    built_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "stations.json").write_text(stations_text, encoding="utf-8")
+    (OUT / "index.json").write_text(index(stations_text, len(payload["stations"]), built_at),
+                                    encoding="utf-8")
+    print(f"stations.json: {len(payload['stations']):,} rows, {len(stations_text.encode()):,} bytes")
+    for provider in payload["providers"]:
+        print(f"  {provider['rows']:>6,}  {provider.get('title')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

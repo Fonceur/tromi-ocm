@@ -1,0 +1,83 @@
+name: Build stations file
+
+# Once a week: the app refreshes every 7 days and a handful of rows change in a month.
+# Off the hour on purpose, because GitHub delays or drops scheduled runs under load,
+# worst at the top of the hour. A dropped run only ages the file by another week.
+#
+# Schedule and manual runs only. Never add pull_request or push: the build step holds
+# the Open Charge Map key.
+on:
+  schedule:
+    - cron: "17 9 * * 3"
+  workflow_dispatch:
+
+# Read-only by default. Only the publish job, which never sees the key, can push.
+permissions:
+  contents: read
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # The runner's own Python and the standard library: nothing is installed in the
+      # job that holds the key.
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests
+
+      # Exits non-zero on an answer that looks wrong, so nothing below this step runs
+      # and Pages keeps serving the last good file. The key is in this step's
+      # environment only, and build.py sends it in a header and prints no request.
+      - name: Build
+        env:
+          OCM_API_KEY: ${{ secrets.OCM_API_KEY }}
+        run: python3 build.py
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: data
+          path: data/
+          retention-days: 1
+          if-no-files-found: error
+
+  # Its own job, so the token that can push never sits beside the key.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: data
+          path: data
+
+      # index.json carries the build time, so every run commits: that tells a reader
+      # the job is alive, and keeps the schedule past GitHub's 60-day rule.
+      # stations.json has no time in it and changes only when the data does.
+      - name: Publish
+        run: |
+          git add data
+          if git diff --cached --quiet; then
+            echo "Nothing to publish."
+            exit 0
+          fi
+          if git diff --cached --quiet -- data/qc/stations.json; then
+            what="no change"
+          else
+            what="updated"
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "stations: $(python3 -c "import json; print(json.load(open('data/qc/index.json'))['rows'])") rows, $what"
+          git pull -q --rebase
+          git push -q

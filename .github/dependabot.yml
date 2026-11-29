@@ -1,0 +1,10 @@
+# The workflow's actions are pinned to commit SHAs, so nothing updates them but
+# these pull requests, which move the SHA and its version comment together.
+# The workflow never runs on a pull request, so run the unit tests locally before
+# merging one. There is no pip entry: the build installs nothing.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
