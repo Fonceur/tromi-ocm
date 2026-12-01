@@ -35,6 +35,9 @@ hold.
 "providers":[
 {"id":2,"title":"afdc.energy.gov","url":"http://www.afdc.energy.gov/","license":"…","rows":10116}
 ],
+"connection_types":[
+{"id":2,"title":"CHAdeMO"}
+],
 "stations":[
 {"id":121340,"title":"County of Simcoe - Museum","address":"1151 Highway 26","town":"Minesing","province":"ON","postcode":"L9X 0Z7","lat":44.444431,"lon":-79.748559,"operator":"Shell Recharge","usage_cost":"Free","status_updated":"2023-05-01T06:10:00Z","provider":2,"connections":[{"type":2,"level":3,"kw":40,"quantity":1}]}
 ]}
@@ -46,21 +49,25 @@ hold.
 - `province` is as entered: "QC", "Quebec" and "Québec" all occur.
 - `operator` is the operator's title from Open Charge Map's reference data.
 - `connections[].type` and `level` are Open Charge Map's `ConnectionTypeID` and `LevelID`.
+- `connection_types` lists each `type` the rows use, sorted by `id`, with its title from Open
+  Charge Map's reference data ("Type 1 (J1772)", "CCS (Type 1)"…), so an app can name a
+  connector without that data. `title` is left out when Open Charge Map's is blank.
 - `provider` is the `id` of an entry in `providers`.
 - A row is listed whatever its status, sites still planned included, as the API returns them.
 
 **A failed run means the answer looks wrong:** under 9,000 rows, under 90% of the rows already
-published, cut at the API's cap, a row with no title or position, or a data provider Open
-Charge Map doesn't flag as open data. It publishes nothing, so Pages keeps serving the last
-good file and `built_at` ages.
+published, cut at the API's cap, a row with no title or position, an operator or connector
+type missing from the reference data, or a data provider Open Charge Map doesn't flag as open
+data. It publishes nothing, so Pages keeps serving the last good file and `built_at` ages.
 
-These fields mirror the app's `OcmFileStationDto`. Adding a key is safe: the app ignores the
-ones it doesn't know.
+These fields mirror what the apps read: Android's `OcmFileStationDto` and iOS's
+`OcmFileRemoteDataSource`. Adding a key is safe: both ignore the ones they don't know. iOS
+reads `connection_types` (from 1.0.4); Android names connectors from its own table.
 
-**The format can't break in place.** Tromi 1.0.10 and later refuse a file whose `schema` isn't
-1, so `stations.json` and `index.json` stay schema 1 at these URLs for as long as any shipped
-version reads them. A change that removes or renames a key, or changes a value's type, goes in
-a new file name beside these.
+**The format can't break in place.** Tromi 1.0.10 and later on Android, and 1.0.4 and later
+on iPhone and iPad, refuse a file whose `schema` isn't 1, so `stations.json` and `index.json`
+stay schema 1 at these URLs for as long as any shipped version reads them. A change that
+removes or renames a key, or changes a value's type, goes in a new file name beside these.
 
 ```bash
 python3 -m unittest discover -s tests

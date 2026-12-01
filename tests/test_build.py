@@ -18,6 +18,10 @@ REFERENCE = {
          "IsOpenDataLicensed": True, "License": "may be used for any purpose whatsoever."},
         {"ID": 9, "Title": "Closed Co", "IsOpenDataLicensed": False, "License": "All rights reserved"},
     ],
+    "ConnectionTypes": [
+        {"ID": 0, "Title": "Unknown"}, {"ID": 2, "Title": "CHAdeMO", "FormalName": "IEC 62196-3 Configuration AA"},
+        {"ID": 32, "Title": "CCS (Type 1)"}, {"ID": 5, "Title": " "},
+    ],
 }
 
 
@@ -119,6 +123,25 @@ class Build(unittest.TestCase):
             build.build([poi(i) for i in range(8)], REFERENCE, published_rows=10)
         build.build([poi(i) for i in range(9)], REFERENCE, published_rows=10)
 
+    def test_connection_types_list_the_types_the_rows_use_with_their_titles(self):
+        payload = build.build([poi(1), poi(2)], REFERENCE)
+        self.assertEqual(payload["connection_types"], [
+            {"id": 2, "title": "CHAdeMO"}, {"id": 32, "title": "CCS (Type 1)"},
+        ])
+
+    def test_a_connection_with_no_type_lists_none(self):
+        payload = build.build([poi(1, Connections=[{"ID": 1, "LevelID": 2}])], REFERENCE)
+        self.assertEqual(payload["stations"][0]["connections"], [{"level": 2}])
+        self.assertEqual(payload["connection_types"], [])
+
+    def test_a_blank_connection_type_title_leaves_its_title_out(self):
+        payload = build.build([poi(1, Connections=[{"ID": 1, "ConnectionTypeID": 5}])], REFERENCE)
+        self.assertEqual(payload["connection_types"], [{"id": 5}])
+
+    def test_a_connection_type_missing_from_the_reference_data_refuses_the_file(self):
+        with self.assertRaisesRegex(build.Refused, "connection type 404"):
+            build.build([poi(1, Connections=[{"ID": 1, "ConnectionTypeID": 404}])], REFERENCE)
+
     def test_something_other_than_a_list_refuses_the_file(self):
         with self.assertRaises(build.Refused):
             build.build({"error": "quota"}, REFERENCE)
@@ -144,6 +167,11 @@ class Render(unittest.TestCase):
     def test_each_row_has_its_own_line(self):
         lines = self.text.splitlines()
         self.assertEqual(sum(1 for line in lines if line.startswith('{"id":') and '"lat":' in line), 2)
+
+    def test_each_connection_type_has_its_own_line_before_the_stations(self):
+        lines = [line.rstrip(",") for line in self.text.splitlines()]
+        self.assertEqual(lines.index('{"id":2,"title":"CHAdeMO"}') + 1, lines.index('{"id":32,"title":"CCS (Type 1)"}'))
+        self.assertLess(lines.index('"connection_types":['), lines.index('"stations":['))
 
     def test_the_same_answer_in_another_order_renders_the_same_bytes(self):
         again = build.render(build.build([poi(1, provider=1), poi(2)], REFERENCE))

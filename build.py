@@ -8,8 +8,8 @@ writes nothing and fails, which leaves the last good file in place.
 Standard library only, on purpose: this is the one step that holds the API key, so no
 installed package runs beside it.
 
-Keep the fields in step with the app's `OcmFileStationDto`, and never break the format in
-place: see the README.
+Keep the fields in step with what the apps read (Android's `OcmFileStationDto`, iOS's
+`OcmFileRemoteDataSource`), and never break the format in place: see the README.
 """
 import argparse
 import hashlib
@@ -158,6 +158,25 @@ def providers(stations, reference):
     return listed
 
 
+def connection_types(stations, reference):
+    """The connector types the rows published use, each with its title as Open Charge Map
+    gives it, so the app can name a connector without the reference data. A type that
+    isn't in the reference data refuses the whole file, as an operator does."""
+    known = {t.get("ID"): t for t in reference.get("ConnectionTypes", [])}
+    used = sorted({c["type"] for row in stations for c in row["connections"] if "type" in c})
+    listed = []
+    for type_id in used:
+        connection_type = known.get(type_id)
+        if connection_type is None:
+            raise Refused(f"connection type {type_id} isn't in the reference data")
+        title = text(connection_type.get("Title"), f"connection type {type_id} Title")
+        listed.append(without_nulls([
+            ("id", type_id),
+            ("title", title if title and title.strip() else None),
+        ]))
+    return listed
+
+
 def build(pois, reference, published_rows=None):
     """The file's content. Raises Refused for an answer that shouldn't replace the
     published file: cut at the cap, too short, or a row the app couldn't read."""
@@ -180,6 +199,7 @@ def build(pois, reference, published_rows=None):
         "schema": SCHEMA_VERSION,
         "source": "Open Charge Map (https://openchargemap.org)",
         "providers": providers(stations, reference),
+        "connection_types": connection_types(stations, reference),
         "stations": stations,
     }
 
