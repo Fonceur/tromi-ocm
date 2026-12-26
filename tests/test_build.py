@@ -212,6 +212,71 @@ class Get(unittest.TestCase):
                 build.get("poi/", {}, "s3cret")
         self.assertEqual(str(caught.exception), "poi/: HTTP 403")
 
+    def answering(self, *answers):
+        """Runs get() with urlopen giving each of `answers` in turn (an exception is
+        raised). Returns (result or the Refused raised, calls, waits, printed)."""
+        class Response:
+            def __init__(self, body): self.body = body
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def read(self): return self.body
+
+        left = list(answers)
+        calls = []
+
+        def fake(request, timeout):
+            calls.append(request.full_url)
+            answer = left.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return Response(answer)
+
+        printed = []
+        with mock.patch.object(build.urllib.request, "urlopen", fake), \
+                mock.patch.object(build.time, "sleep") as sleep, \
+                mock.patch("builtins.print", lambda *a, **_: printed.append(" ".join(map(str, a)))):
+            try:
+                result = build.get("poi/", {}, "s3cret")
+            except build.Refused as e:
+                result = e
+        return result, len(calls), [c.args[0] for c in sleep.call_args_list], "\n".join(printed)
+
+    def http_error(self, code):
+        return build.urllib.error.HTTPError("https://example.invalid/", code, "x", {}, None)
+
+    def test_a_call_with_no_answer_gets_one_more_try(self):
+        unreachable = build.urllib.error.URLError(OSError(101, "Network is unreachable"))
+        result, calls, waits, printed = self.answering(unreachable, b"[1]")
+        self.assertEqual(result, [1])
+        self.assertEqual(calls, 2)
+        self.assertEqual(waits, [build.RETRY_WAIT_SECONDS])
+        self.assertNotIn("s3cret", printed)
+        self.assertNotIn("http", printed)
+
+    def test_a_5xx_gets_one_more_try(self):
+        result, calls, _, _ = self.answering(self.http_error(503), b"[2]")
+        self.assertEqual((result, calls), ([2], 2))
+
+    def test_a_4xx_is_the_api_s_answer_and_is_not_tried_again(self):
+        result, calls, waits, _ = self.answering(self.http_error(429), b"[3]")
+        self.assertEqual(str(result), "poi/: HTTP 429")
+        self.assertEqual((calls, waits), (1, []))
+
+    def test_a_second_failure_refuses(self):
+        result, calls, waits, _ = self.answering(self.http_error(502), TimeoutError())
+        self.assertEqual(str(result), "poi/: TimeoutError")
+        self.assertEqual((calls, len(waits)), (2, 1))
+
+    def test_a_body_cut_short_gets_one_more_try(self):
+        for fault in (build.http.client.IncompleteRead(b"[1"), ConnectionResetError()):
+            result, calls, _, _ = self.answering(fault, b"[5]")
+            self.assertEqual((result, calls), ([5], 2), fault)
+
+    def test_an_answer_that_is_not_json_is_not_tried_again(self):
+        result, calls, _, _ = self.answering(b"<html>", b"[4]")
+        self.assertEqual(str(result), "poi/: JSONDecodeError")
+        self.assertEqual(calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

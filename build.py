@@ -13,9 +13,11 @@ Keep the fields in step with what the apps read (Android's `OcmFileStationDto`, 
 """
 import argparse
 import hashlib
+import http.client
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -41,22 +43,38 @@ MAX_RESULTS = 20_000
 ROW_FLOOR = 9_000
 MIN_SHARE_OF_PUBLISHED = 0.9
 
+# Each of the two calls: one more try after a call with no answer or a 5xx (`get`).
+ATTEMPTS = 2
+RETRY_WAIT_SECONDS = 60
+
 
 class Refused(Exception):
     """The answer can't be published: write nothing and fail so someone is told."""
 
 
 def get(path, params, key):
-    """One GET. The key rides a header, so it is in no URL, and no error text carries it."""
+    """One GET. The key rides a header, so it is in no URL, and no error text carries it.
+
+    A call that got no answer, or a 5xx, gets one more try: the job runs once a week, so
+    a passing fault would otherwise age the file by another week. A 4xx is the API's
+    answer (a refused key, a spent quota) and isn't retried.
+    """
     url = f"{API}/{path}?{urllib.parse.urlencode(params)}"
     request = urllib.request.Request(url, headers={"X-API-Key": key, "User-Agent": USER_AGENT})
-    try:
-        with urllib.request.urlopen(request, timeout=300) as response:
-            return json.loads(response.read())
-    except urllib.error.HTTPError as e:
-        raise Refused(f"{path}: HTTP {e.code}") from None
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as e:
-        raise Refused(f"{path}: {type(e).__name__}") from None
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                return json.loads(response.read())
+        except urllib.error.HTTPError as e:
+            problem, again = f"HTTP {e.code}", e.code >= 500
+        # OSError covers URLError, a timeout and a connection reset while the body is
+        # read; HTTPException, a body cut short (IncompleteRead).
+        except (OSError, http.client.HTTPException, json.JSONDecodeError) as e:
+            problem, again = type(e).__name__, not isinstance(e, json.JSONDecodeError)
+        if not again or attempt == ATTEMPTS:
+            raise Refused(f"{path}: {problem}")
+        print(f"{path}: {problem}; trying again in {RETRY_WAIT_SECONDS} s", flush=True)
+        time.sleep(RETRY_WAIT_SECONDS)
 
 
 def fetch(key):
