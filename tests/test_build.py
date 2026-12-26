@@ -113,11 +113,6 @@ class Build(unittest.TestCase):
         with self.assertRaisesRegex(build.Refused, "twice"):
             build.build([poi(1), poi(1)], REFERENCE)
 
-    def test_an_answer_at_the_cap_is_cut_short(self):
-        with mock.patch.object(build, "MAX_RESULTS", 2):
-            with self.assertRaisesRegex(build.Refused, "cap"):
-                build.build([poi(1), poi(2)], REFERENCE)
-
     def test_far_fewer_rows_than_published_refuses_the_file(self):
         with self.assertRaisesRegex(build.Refused, "against 10 published"):
             build.build([poi(i) for i in range(8)], REFERENCE, published_rows=10)
@@ -276,6 +271,84 @@ class Get(unittest.TestCase):
         result, calls, _, _ = self.answering(b"<html>", b"[4]")
         self.assertEqual(str(result), "poi/: JSONDecodeError")
         self.assertEqual(calls, 1)
+
+
+class FetchPois(unittest.TestCase):
+    def fetching(self, answer_for, cap=3):
+        """Runs fetch_pois() with `answer_for(south, west, north, east)` as the API.
+        Returns (pois or the Refused raised, the pieces asked for)."""
+        asked = []
+
+        def fake(path, params, key):
+            self.assertEqual((path, key, params["maxresults"]), ("poi/", "s3cret", cap))
+            corners = params["boundingbox"].replace("(", "").replace(")", "").split(",")
+            asked.append(tuple(float(c) for c in corners))
+            return answer_for(*asked[-1])
+
+        with mock.patch.object(build, "get", fake), mock.patch.object(build, "MAX_RESULTS", cap), \
+                mock.patch("builtins.print"):
+            try:
+                return build.fetch_pois("s3cret"), asked
+            except build.Refused as e:
+                return e, asked
+
+    def test_the_area_is_asked_for_in_pieces_that_cover_it_and_overlap(self):
+        _, asked = self.fetching(lambda *_: [])
+        south, west, north, east = build.AREA
+        self.assertEqual(len(asked), len(build.SPLIT_LONGITUDES) + 1)
+        self.assertEqual((asked[0][1], asked[-1][3]), (west, east))
+        for piece, following in zip(asked, asked[1:]):
+            self.assertEqual((piece[0], piece[2]), (south, north))
+            self.assertLess(following[1], piece[3])
+            self.assertAlmostEqual(piece[3] - following[1], build.OVERLAP_DEGREES)
+
+    def test_the_bounding_box_reads_as_the_api_takes_it(self):
+        self.assertEqual(build.bounding_box((43.4, -79.8, 62.6, -57.1)), "(43.4,-79.8),(62.6,-57.1)")
+
+    def test_a_row_two_pieces_return_is_kept_once(self):
+        cut = build.SPLIT_LONGITUDES[0]
+        pois, _ = self.fetching(
+            lambda s, w, n, e: [poi(1), poi(2)] if e <= cut else [poi(2), poi(3)])
+        self.assertEqual([p["ID"] for p in pois], [1, 2, 3])
+
+    def test_the_same_id_twice_in_one_answer_is_left_for_build_to_refuse(self):
+        pois, _ = self.fetching(lambda s, w, n, e: [poi(1), poi(1)] if w == build.AREA[1] else [])
+        self.assertEqual([p["ID"] for p in pois], [1, 1])
+
+    def test_a_piece_at_the_cap_is_halved_and_asked_for_again(self):
+        cut = build.SPLIT_LONGITUDES[0]
+        west_edge = build.AREA[1]
+
+        def answer_for(s, w, n, e):
+            if w == west_edge and e == cut:
+                return [poi(1), poi(2), poi(3)]  # the cap: cut short, so never used
+            return [poi(4), poi(5)] if e <= cut else [poi(9)]
+
+        pois, asked = self.fetching(answer_for)
+        self.assertEqual(len(asked), 4)
+        middle = round((west_edge + cut) / 2, 4)
+        self.assertEqual((asked[1][1], asked[1][3]), (west_edge, middle))
+        self.assertAlmostEqual(asked[2][1], middle - build.OVERLAP_DEGREES)
+        self.assertEqual(asked[2][3], cut)
+        self.assertEqual([p["ID"] for p in pois], [4, 5, 9])
+
+    def test_answers_always_at_the_cap_refuse_after_a_few_calls(self):
+        result, asked = self.fetching(lambda *_: [poi(1), poi(2), poi(3)])
+        self.assertIsInstance(result, build.Refused)
+        self.assertIn("cap", str(result))
+        self.assertEqual(len(asked), build.MAX_POI_CALLS)
+
+    def test_something_other_than_a_list_refuses(self):
+        result, asked = self.fetching(lambda *_: {"error": "x"})
+        self.assertEqual(str(result), "the POI answer isn't a list")
+        self.assertEqual(len(asked), 1)
+
+    def test_the_first_cut_leaves_each_piece_well_under_the_cap(self):
+        # The published file's own rows: a cut that drifts to one side costs a call a week.
+        published = json.loads((build.OUT / "stations.json").read_text(encoding="utf-8"))["stations"]
+        for south, west, north, east in build.pieces(build.AREA, build.SPLIT_LONGITUDES):
+            rows = sum(1 for row in published if west <= row["lon"] <= east)
+            self.assertLess(rows, build.MAX_RESULTS * 0.8, (west, east))
 
 
 if __name__ == "__main__":

@@ -32,18 +32,35 @@ USER_AGENT = "tromi-ocm/1.0 (https://github.com/Fonceur/tromi-ocm)"
 SCHEMA_VERSION = 1
 
 # The app's area: Québec and what a trip out of it reaches (OcmRemoteDataSource).
-BOUNDING_BOX = "(43.4,-79.8),(62.6,-57.1)"
+# (south, west, north, east).
+AREA = (43.4, -79.8, 62.6, -57.1)
 COUNTRY = "CA"
 # A hard cap, not a page size: Open Charge Map stops at it without saying so, so an
-# answer of exactly this many rows is treated as cut short.
-MAX_RESULTS = 20_000
+# answer of this many rows is treated as cut short. Open Charge Map set it on 2026-12-24
+# (`MaxResultsLimit`, default 10,000, in ocm-system's SearchFilterSettings.cs, commit
+# aff54bc4), announced nowhere: on 2026-12-26 two runs asking for 20,000 each got exactly
+# 10,000 of the area's 11,787 rows, in no stated order. The limit is a server setting,
+# so a lower one would show only as a short total, which `build` refuses.
+MAX_RESULTS = 10_000
+# So the area is asked for in pieces, cut at these longitudes, and the answers joined
+# by POI id. Montréal's meridian halves the rows: 5,855 west of it and 5,932 east in the
+# file of 2026-12-23. A piece that still comes back at the cap is halved again
+# (`fetch_pois`), so growth costs a call, not a failed week. Open Charge Map's own
+# route past the limit is paging by id (`sortby=id_asc` with `greaterthanid`); pieces of
+# the map were chosen instead because they don't depend on the server's sort order.
+SPLIT_LONGITUDES = (-73.6,)
+# Neighbouring pieces overlap by this much, about 80 m, so a charger on the line is in
+# one of them at least; a row both return is kept once.
+OVERLAP_DEGREES = 0.001
+# Halving stops here: more calls than this means the answers aren't what they seem.
+MAX_POI_CALLS = 8
 
 # 11,791 rows on 2026-11-29. Under the floor, or under this share of the rows already
 # published, reads as a short answer.
 ROW_FLOOR = 9_000
 MIN_SHARE_OF_PUBLISHED = 0.9
 
-# Each of the two calls: one more try after a call with no answer or a 5xx (`get`).
+# Each call: one more try after a call with no answer or a 5xx (`get`).
 ATTEMPTS = 2
 RETRY_WAIT_SECONDS = 60
 
@@ -77,13 +94,61 @@ def get(path, params, key):
         time.sleep(RETRY_WAIT_SECONDS)
 
 
+def pieces(area, longitudes):
+    """`area` cut at each of `longitudes`, west to east, neighbours overlapping."""
+    south, west, north, east = area
+    edges = [west, *sorted(longitudes), east]
+    return [(south, round(lo - (OVERLAP_DEGREES if i else 0), 4), north, hi)
+            for i, (lo, hi) in enumerate(zip(edges, edges[1:]))]
+
+
+def halves(area):
+    south, west, north, east = area
+    return pieces(area, [round((west + east) / 2, 4)])
+
+
+def bounding_box(area):
+    """As the API takes it: two opposite corners, each `(latitude,longitude)`."""
+    south, west, north, east = area
+    return f"({south},{west}),({north},{east})"
+
+
+def fetch_pois(key):
+    """Every POI of AREA, asked for piece by piece and joined by id.
+
+    An answer at the cap is cut short, with nothing saying which rows are missing, so
+    its piece is halved and asked for again. A row two pieces return (the overlap) is
+    kept once; the same id twice in one answer is left for `build` to refuse.
+    `compact` drops the nested reference objects, which `reference` then resolves: the
+    same values in 11 MB instead of 38 MB.
+    """
+    pending = pieces(AREA, SPLIT_LONGITUDES)
+    pois, seen, calls = [], set(), 0
+    while pending:
+        piece = pending.pop(0)
+        if calls == MAX_POI_CALLS:
+            raise Refused(f"{calls} POI calls and still an answer at the cap")
+        calls += 1
+        answer = get("poi/", {"boundingbox": bounding_box(piece), "countrycode": COUNTRY,
+                              "maxresults": MAX_RESULTS, "compact": "true",
+                              "verbose": "false"}, key)
+        if not isinstance(answer, list):
+            raise Refused("the POI answer isn't a list")
+        print(f"poi/ {bounding_box(piece)}: {len(answer):,} rows", flush=True)
+        if len(answer) >= MAX_RESULTS:
+            if piece[3] - piece[1] <= 4 * OVERLAP_DEGREES:
+                raise Refused(f"{len(answer)} rows, the cap, in a piece too narrow to halve")
+            pending[:0] = halves(piece)
+            continue
+        ids = [row.get("ID") if isinstance(row, dict) else None for row in answer]
+        pois += [row for row, row_id in zip(answer, ids) if row_id is None or row_id not in seen]
+        seen.update(row_id for row_id in ids if row_id is not None)
+    return pois
+
+
 def fetch(key):
-    """(pois, reference). `compact` drops the nested reference objects, which
-    `reference` then resolves: the same values in 11 MB instead of 38 MB."""
-    pois = get("poi/", {"boundingbox": BOUNDING_BOX, "countrycode": COUNTRY,
-                        "maxresults": MAX_RESULTS, "compact": "true", "verbose": "false"}, key)
-    reference = get("referencedata/", {}, key)
-    return pois, reference
+    """(pois, reference)."""
+    return fetch_pois(key), get("referencedata/", {}, key)
 
 
 def text(value, where):
@@ -197,11 +262,10 @@ def connection_types(stations, reference):
 
 def build(pois, reference, published_rows=None):
     """The file's content. Raises Refused for an answer that shouldn't replace the
-    published file: cut at the cap, too short, or a row the app couldn't read."""
+    published file: too short, or a row the app couldn't read. An answer cut at the
+    API's cap never gets here (`fetch_pois`)."""
     if not isinstance(pois, list):
         raise Refused("the POI answer isn't a list")
-    if len(pois) >= MAX_RESULTS:
-        raise Refused(f"{len(pois)} rows, the cap: the answer is cut short")
     if len(pois) < ROW_FLOOR:
         raise Refused(f"only {len(pois)} rows (floor {ROW_FLOOR})")
     if published_rows and len(pois) < published_rows * MIN_SHARE_OF_PUBLISHED:

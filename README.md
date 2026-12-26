@@ -17,7 +17,10 @@ https://fonceur.github.io/tromi-ocm/data/qc/stations.json
 
 `.github/workflows/build.yml` runs `build.py` once a week. It asks Open Charge Map for
 the chargers in Canada within `(43.4,-79.8),(62.6,-57.1)`, Québec and what a trip out of it
-reaches, and commits the result.
+reaches, and commits the result. Open Charge Map cuts an answer at 10,000 rows without saying
+so (since 2026-12-24, its `MaxResultsLimit`; the area holds about 11,800), so the build asks for the area in two
+pieces, west and east of Montréal, joins them by POI id, and halves any piece that still comes
+back at the cap.
 
 `index.json` is small and changes on every run:
 
@@ -56,7 +59,7 @@ hold.
 - A row is listed whatever its status, sites still planned included, as the API returns them.
 
 **A failed run means the answer looks wrong:** under 9,000 rows, under 90% of the rows already
-published, cut at the API's cap, a row with no title or position, an operator or connector
+published, still at the API's cap after 8 calls, a row with no title or position, an operator or connector
 type missing from the reference data, or a data provider Open Charge Map doesn't flag as open
 data. It publishes nothing, so Pages keeps serving the last good file and `built_at` ages.
 
@@ -71,7 +74,7 @@ removes or renames a key, or changes a value's type, goes in a new file name bes
 
 ```bash
 python3 -m unittest discover -s tests
-OCM_API_KEY=… python3 build.py                  # two API calls
+OCM_API_KEY=… python3 build.py                  # three API calls
 OCM_API_KEY=… python3 build.py --save-raw raw   # and keep the API's answers
 python3 build.py --raw-dir raw                  # rebuild from them, no API call
 ```
