@@ -81,7 +81,7 @@ python3 build.py --raw-dir raw                  # rebuild from them, no API call
 
 The build uses the standard library only. It is the one step that holds the API key, so no
 installed package runs beside it, and the workflow runs on its schedule or by hand, never on a
-pull request.
+pull request. A pull request runs only `.github/workflows/tests.yml`: the unit tests, with no key.
 
 ## Licence and credits
 

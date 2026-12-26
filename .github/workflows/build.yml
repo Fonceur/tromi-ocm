@@ -5,7 +5,7 @@ name: Build stations file
 # worst at the top of the hour. A dropped run only ages the file by another week.
 #
 # Schedule and manual runs only. Never add pull_request or push: the build step holds
-# the Open Charge Map key.
+# the Open Charge Map key. Pull requests get tests.yml, which holds none.
 on:
   schedule:
     - cron: "17 9 * * 3"
